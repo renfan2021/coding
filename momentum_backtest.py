@@ -6,25 +6,32 @@ warnings.filterwarnings('ignore')
 
 
 class MomentumBacktest:
-    """正股动量转债策略回测。
+    """正股动量/反转双模式转债策略回测。
 
     策略信号：基础筛选后，按正股近 momentum_window 日涨跌幅排序，
-    取动量最高的前 top_pct 比例（至少 1 只）等权持有。
+    取 top_pct 比例（至少 1 只）等权持有。方向由外部择时信号决定：
+    signal_path 文件（两列：日期、0/1）中，信号日取该日期（或其前最近
+    日期）对应的值——0 买动量最高的前 top_pct（动量策略），
+    1 买动量最低的后 top_pct（反转策略）；无信号文件或日期早于
+    首条记录时按 0（动量）处理。
 
     交易口径：每 rebalance_period 个交易日在【收盘】按策略条件筛选产生信号，
     但当日不交易，于【次日开盘】换仓（卖出旧组合 + 等权买入新组合），
     以模拟理想状态下的真实执行，避免用当日收盘价选券又赚当日收益的前视偏差。
     """
 
-    def __init__(self, data_path, start_date='2018-01-01', end_date=None,
-                 rebalance_period=20, momentum_window=20, top_pct=0.1):
+    def __init__(self, data_path, signal_path=None, start_date='2018-01-01',
+                 end_date=None, rebalance_period=20, momentum_window=20,
+                 top_pct=0.2):
         self.data_path = data_path
+        self.signal_path = signal_path
         self.start_date = pd.to_datetime(start_date)
         self.end_date = pd.to_datetime(end_date) if end_date else None
         self.rebalance_period = rebalance_period
         self.momentum_window = momentum_window
         self.top_pct = top_pct
         self.data = self._load_data(data_path)
+        self.flag_series = self._load_signal(signal_path)
 
         self.trade_dates = sorted(self.data['trade_date'].unique())
         self.trade_dates = [d for d in self.trade_dates if d >= self.start_date]
@@ -68,6 +75,33 @@ class MomentumBacktest:
               f"{df['trade_date'].nunique()}个交易日")
         return df
 
+    def _load_signal(self, signal_path):
+        """读取择时信号文件（两列：日期、0/1），返回以日期为索引的Series。
+
+        兼容有/无表头：首列解析不出日期的行（如表头行）会被丢弃。
+        """
+        if signal_path is None:
+            print("未提供择时信号文件，全程执行动量策略")
+            return None
+        raw = pd.read_excel(signal_path, header=None)
+        dates = pd.to_datetime(raw.iloc[:, 0], errors='coerce')
+        flags = pd.to_numeric(raw.iloc[:, 1], errors='coerce')
+        valid = dates.notna() & flags.notna()
+        s = pd.Series(flags[valid].astype(int).values,
+                      index=dates[valid]).sort_index()
+        print(f"择时信号加载完成，共{len(s)}条，区间 "
+              f"{s.index[0].strftime('%Y-%m-%d')} 至 "
+              f"{s.index[-1].strftime('%Y-%m-%d')}，"
+              f"其中反转(1)信号 {int((s == 1).sum())} 条")
+        return s
+
+    def _get_flag(self, date):
+        """取信号日对应的择时标志：该日期或其前最近日期的值；缺失按0（动量）"""
+        if self.flag_series is None:
+            return 0
+        v = self.flag_series.asof(date)
+        return int(v) if pd.notna(v) else 0
+
     # ------------------------------------------------------------------ #
     #  样本筛选                                                           #
     # ------------------------------------------------------------------ #
@@ -82,12 +116,18 @@ class MomentumBacktest:
         mask &= df_date['close'] >= 80
         return df_date[mask]
 
-    def _select_portfolio(self, df_filtered):
-        """筛选后按正股动量取前 top_pct 作为组合成分（动量策略）"""
+    def _select_portfolio(self, df_filtered, flag=0):
+        """筛选后按正股动量取 top_pct 作为组合成分。
+
+        flag=0 取动量最高的前 top_pct（动量策略）；
+        flag=1 取动量最低的后 top_pct（反转策略）。
+        """
         df_valid = df_filtered.dropna(subset=['momentum'])
         if len(df_valid) == 0:
             return df_valid
         n_select = max(1, int(np.ceil(len(df_valid) * self.top_pct)))
+        if flag == 1:
+            return df_valid.nsmallest(n_select, 'momentum')
         return df_valid.nlargest(n_select, 'momentum')
 
     # ------------------------------------------------------------------ #
@@ -198,8 +238,9 @@ class MomentumBacktest:
             # ---- (3) 信号日收盘筛选，标记次日开盘执行 ----
             need_signal = (i == 0) or (rebalance_counter >= self.rebalance_period)
             if need_signal and (i + 1 < n_days):
+                flag = self._get_flag(date)
                 filtered = self._filter_universe(df_date)
-                selected = self._select_portfolio(filtered)
+                selected = self._select_portfolio(filtered, flag)
                 if len(selected) > 0:
                     old_codes = set(positions.keys())
                     new_codes = list(selected.index)
@@ -207,6 +248,8 @@ class MomentumBacktest:
                     rebalance_records.append({
                         'signal_date': date,
                         'exec_date': self.trade_dates[i + 1],
+                        'flag': flag,
+                        'mode': '反转' if flag == 1 else '动量',
                         'n_universe': len(df_date),
                         'n_filtered': len(filtered),
                         'n_selected': len(selected),
@@ -324,8 +367,12 @@ class MomentumBacktest:
         print("\n" + "=" * 60)
         print("               策略回测报告")
         print("=" * 60)
-        print(f"\n策略: 正股动量策略 (近{self.momentum_window}日涨跌幅 "
-              f"Top {self.top_pct:.0%}, 等权)")
+        print(f"\n策略: 正股动量/反转双模式 (近{self.momentum_window}日涨跌幅, "
+              f"{self.top_pct:.0%}比例, 等权)")
+        print(f"择时: 信号0买动量前{self.top_pct:.0%}，信号1买动量后{self.top_pct:.0%}")
+        n_rev = sum(1 for r in self.rebalance_records if r['flag'] == 1)
+        print(f"调仓模式分布: 动量 {len(self.rebalance_records) - n_rev} 次, "
+              f"反转 {n_rev} 次")
         print(f"执行: 信号日收盘筛选，次日开盘换仓")
         print(f"回测区间: {self.nav_df.index[0].strftime('%Y-%m-%d')} 至 "
               f"{self.nav_df.index[-1].strftime('%Y-%m-%d')}")
@@ -368,7 +415,8 @@ class MomentumBacktest:
         print("=" * 60)
         for rec in records:
             print(f"\n信号日: {rec['signal_date'].strftime('%Y-%m-%d')} → "
-                  f"执行日: {rec['exec_date'].strftime('%Y-%m-%d')}")
+                  f"执行日: {rec['exec_date'].strftime('%Y-%m-%d')} "
+                  f"[{rec['mode']}]")
             print(f"  全市场: {rec['n_universe']}只 → 筛选后: {rec['n_filtered']}只 → "
                   f"入选: {rec['n_selected']}只")
             print(f"  换手率: {rec['turnover']:.2%}")
@@ -460,6 +508,8 @@ class MomentumBacktest:
             rebalance_rows.append({
                 'signal_date': rec['signal_date'].strftime('%Y-%m-%d'),
                 'exec_date': rec['exec_date'].strftime('%Y-%m-%d'),
+                'flag': rec['flag'],
+                'mode': rec['mode'],
                 'n_universe': rec['n_universe'],
                 'n_filtered': rec['n_filtered'],
                 'n_selected': rec['n_selected'],
@@ -494,11 +544,12 @@ class MomentumBacktest:
 if __name__ == '__main__':
     bt = MomentumBacktest(
         data_path=r"D:\Desktop\转债PPT\cb_data.csv",
+        signal_path=r"D:\Desktop\转债PPT\date.xlsx",
         start_date='2018-01-01',
         end_date=None,
         rebalance_period=20,
         momentum_window=20,
-        top_pct=0.1
+        top_pct=0.2
     )
 
     bt.run()
