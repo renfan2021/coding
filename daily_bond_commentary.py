@@ -1,6 +1,8 @@
 import pandas as pd
 import numpy as np
 import os
+import subprocess
+import sys
 
 
 # 期限顺序，以及每档对应的上下边界（单位：年，None 表示无上界）
@@ -185,6 +187,59 @@ def format_amount(value):
     if value >= 10:
         return f"{value:.0f}"
     return f"{value:.1f}".rstrip('0').rstrip('.')
+
+
+# 是否把生成结果自动复制到剪贴板
+COPY_TO_CLIPBOARD = True
+
+
+def copy_to_clipboard(text):
+    """
+    把文本复制到系统剪贴板，成功返回 True
+
+    依次尝试三条路子，任意一条走通即可：
+        1. pyperclip（若已安装，最省事）
+        2. 系统命令（Windows 的 clip、macOS 的 pbcopy、Linux 的 xclip/xsel）
+        3. tkinter（标准库自带，作为兜底）
+    全部不可用时返回 False，只影响复制，不影响正文输出。
+    """
+    if not text:
+        return False
+
+    try:
+        import pyperclip
+        pyperclip.copy(text)
+        return True
+    except Exception:
+        pass
+
+    if sys.platform == 'win32':
+        commands = [['clip']]
+    elif sys.platform == 'darwin':
+        commands = [['pbcopy']]
+    else:
+        commands = [['xclip', '-selection', 'clipboard'], ['xsel', '--clipboard', '--input']]
+
+    for command in commands:
+        try:
+            # Windows 的 clip 需要带 BOM 的 UTF-16 才能正确处理中文
+            data = text.encode('utf-16') if sys.platform == 'win32' else text.encode('utf-8')
+            subprocess.run(command, input=data, check=True)
+            return True
+        except Exception:
+            continue
+
+    try:
+        import tkinter
+        root = tkinter.Tk()
+        root.withdraw()
+        root.clipboard_clear()
+        root.clipboard_append(text)
+        root.update()  # 必须 update，剪贴板内容才会真正写入
+        root.destroy()
+        return True
+    except Exception:
+        return False
 
 
 # ==================== 大行国债买卖分析 ====================
@@ -568,27 +623,27 @@ def analyze_institution_behavior():
         title_date = report_date.strftime('%m%d') if report_date is not None else ""
         date_prefix = f"{report_date.month}月{report_date.day}日，" if report_date is not None else ""
 
-        # 输出分析结果
-        print(f"\n债市情绪跟踪—{title_date}")
-        print("")
+        # 组装正文
+        lines = [f"债市情绪跟踪—{title_date}", ""]
         if big_bank_analysis:
-            print(f"{date_prefix}{big_bank_analysis}。")
-        print("")
-        print(f"交易盘整体债券{trading_desc}。")
-        print(fund_analysis + "。")
-        print(other_products_analysis + "。")
-        print(securities_analysis + "。")
-        print("")
-        print(f"配置型机构整体债券{allocation_desc}。")
-        print(rural_bank_analysis + "；")
-        print(insurance_analysis + "；")
-        print(wealth_management_analysis + "。")
+            lines.append(f"{date_prefix}{big_bank_analysis}。")
+        lines.append("")
+        lines.append(f"交易盘整体债券{trading_desc}。")
+        lines.append(fund_analysis + "。")
+        lines.append(other_products_analysis + "。")
+        lines.append(securities_analysis + "。")
+        lines.append("")
+        lines.append(f"配置型机构整体债券{allocation_desc}。")
+        lines.append(rural_bank_analysis + "；")
+        lines.append(insurance_analysis + "；")
+        lines.append(wealth_management_analysis + "。")
 
-        # 如果有后三个机构的期限分析，单独输出
+        # 如果有后三个机构的期限分析，单独成句
         if backend_maturity_analyses:
-            print(f"从期限上看，{'，'.join(backend_maturity_analyses)}。")
+            lines.append(f"从期限上看，{'，'.join(backend_maturity_analyses)}。")
 
         return {
+            "正文": "\n".join(lines),
             "大行": big_bank_analysis,
             "交易盘": trading_desc,
             "配置盘": allocation_desc,
@@ -1661,12 +1716,25 @@ def analyze_10y_above_bonds():
 
 
 if __name__ == "__main__":
+    sections = []
+
     # 分析债市机构行为
     result = analyze_institution_behavior()
     if result:
-        print("")
+        sections.append(result["正文"])
 
     # 分析10Y以上国债机构行为
     ten_year_analysis = analyze_10y_above_bonds()
     if ten_year_analysis:
-        print(ten_year_analysis + "。")
+        sections.append(ten_year_analysis + "。")
+
+    report = "\n\n".join(sections)
+    if report:
+        print("")
+        print(report)
+
+        if COPY_TO_CLIPBOARD:
+            if copy_to_clipboard(report):
+                print("\n（以上内容已复制到剪贴板）")
+            else:
+                print("\n（复制剪贴板失败，请手动复制；可执行 pip install pyperclip 后重试）")
