@@ -195,19 +195,21 @@ BIG_BANK_YESTERDAY_TOTAL_ROW = 11      # 昨日合计 E11
 BIG_BANK_TODAY_ROWS = (14, 22)         # 今日明细 B14:D22
 BIG_BANK_TODAY_TOTAL_ROW = 23          # 今日合计 E23
 
-# 期限档在行文中的习惯叫法（7-10Y 即市场口径的10Y，20-30Y 即30Y）
+# 期限档在行文中的习惯叫法：≦1Y 称"1Y"，1-3Y 保留区间，其余一律取区间右端
 BIG_BANK_PERIOD_ALIAS = {
-    '≦1Y': '1Y以内', '<=1Y': '1Y以内', '≤1Y': '1Y以内',
-    '1-3Y': '1-3Y', '3-5Y': '3-5Y', '5-7Y': '5-7Y',
-    '7-10Y': '10Y', '10-15Y': '10-15Y', '15-20Y': '15-20Y',
-    '20-30Y': '30Y', '>30Y': '30Y以上',
+    '≦1Y': '1Y', '<=1Y': '1Y', '≤1Y': '1Y',
+    '1-3Y': '1-3Y',
+    '3-5Y': '5Y', '5-7Y': '7Y', '7-10Y': '10Y',
+    '10-15Y': '15Y', '15-20Y': '20Y', '20-30Y': '30Y',
+    '>30Y': '30Y以上',
 }
 
-# 各期限档的上界叫法，用于"其他X以内老券"这类概括表述
-BIG_BANK_PERIOD_CAP = {
-    '≦1Y': '1Y', '<=1Y': '1Y', '≤1Y': '1Y',
-    '1-3Y': '3Y', '3-5Y': '5Y', '5-7Y': '7Y',
-    '7-10Y': '10Y', '10-15Y': '15Y', '15-20Y': '20Y', '20-30Y': '30Y',
+# 各期限档的上下边界（单位：年，None 表示无上界），用于把连续档合并成区间
+BIG_BANK_PERIOD_BOUNDS = {
+    '≦1Y': (0, 1), '<=1Y': (0, 1), '≤1Y': (0, 1),
+    '1-3Y': (1, 3), '3-5Y': (3, 5), '5-7Y': (5, 7), '7-10Y': (7, 10),
+    '10-15Y': (10, 15), '15-20Y': (15, 20), '20-30Y': (20, 30),
+    '>30Y': (30, None),
 }
 
 # 主次划分的尺度：占比够大、且与榜首差距不悬殊的才算"主要"，其余够格的算"小幅"
@@ -317,62 +319,71 @@ def join_period_labels(labels):
     return '、'.join(labels[:-1]) + '和' + labels[-1]
 
 
+def join_kind_groups(groups):
+    """
+    连接不同券种的短语；某个券种内部已经用过"和"时，券种之间改用顿号，避免"和"字叠用
+    """
+    if len(groups) <= 1:
+        return ''.join(groups)
+    separator = '、' if any('和' in group for group in groups) else '和'
+    return separator.join(groups)
+
+
+def merge_big_bank_periods(selected, periods):
+    """
+    把选中的期限档按连续性合并成区间
+
+    单档直接用习惯叫法，连续多档按区间左右边界表述：
+        ≦1Y+1-3Y      -> 3Y以内
+        3-5Y+5-7Y     -> 3-7Y
+        20-30Y+>30Y   -> 20Y以上
+    """
+    ordered = sorted(set(selected), key=periods.index)
+    if not ordered:
+        return []
+
+    # 先切成若干段连续的档位
+    runs = [[ordered[0]]]
+    for period in ordered[1:]:
+        if periods.index(period) == periods.index(runs[-1][-1]) + 1:
+            runs[-1].append(period)
+        else:
+            runs.append([period])
+
+    labels = []
+    for run in runs:
+        if len(run) == 1:
+            labels.append(BIG_BANK_PERIOD_ALIAS.get(run[0], run[0]))
+            continue
+
+        lower = BIG_BANK_PERIOD_BOUNDS.get(run[0], (None, None))[0]
+        upper = BIG_BANK_PERIOD_BOUNDS.get(run[-1], (None, None))[1]
+
+        if lower is None:  # 期限档不认识，退回逐档罗列
+            labels.extend(BIG_BANK_PERIOD_ALIAS.get(p, p) for p in run)
+        elif lower == 0 and upper is None:
+            labels.append('全期限')
+        elif lower == 0:
+            labels.append(f'{upper}Y以内')
+        elif upper is None:
+            labels.append(f'{lower}Y以上')
+        else:
+            labels.append(f'{lower}-{upper}Y')
+
+    return labels
+
+
 def format_bond_picks(picks, periods):
     """
-    把 [(期限, 券种)] 按券种归并成"1-3Y和10Y老券"这样的表述
+    把 [(期限, 券种)] 按券种归并、连续档合并成区间，如"1Y和3-7Y老券、10Y新券"
     """
     groups = []
     for kind in BOND_KINDS:
-        selected = sorted({p for p, k in picks if k == kind}, key=periods.index)
+        selected = [p for p, k in picks if k == kind]
         if selected:
-            labels = [BIG_BANK_PERIOD_ALIAS.get(p, p) for p in selected]
+            labels = merge_big_bank_periods(selected, periods)
             groups.append(join_period_labels(labels) + kind)
-    return '和'.join(groups)
-
-
-def collapse_minor_group(kind, minor_periods, major_periods, side_periods, periods):
-    """
-    若某券种的"小幅"档位与"主要"档位恰好占满某个上界以内的全部档位，
-    就概括为"其他{上界}以内{券种}"，否则返回 None 交由调用方逐档罗列
-    """
-    if len(minor_periods) < 2:
-        return None
-
-    covered = set(minor_periods) | set(major_periods)
-    cap_idx = max(periods.index(p) for p in covered)
-    cap = BIG_BANK_PERIOD_CAP.get(periods[cap_idx])
-    if cap is None:
-        return None
-
-    # 该券种在此上界以内、且同方向的档位必须已被全部覆盖，才谈得上"其他"
-    within = {p for p in side_periods if periods.index(p) <= cap_idx}
-    if within != covered:
-        return None
-
-    return f"其他{cap}以内{kind}"
-
-
-def format_minor_picks(minors, majors, entries, periods):
-    """
-    生成"小幅"分句的宾语部分，能概括的概括，不能概括的逐档罗列
-    """
-    groups = []
-    for kind in BOND_KINDS:
-        minor_periods = [p for p, k in minors if k == kind]
-        if not minor_periods:
-            continue
-        major_periods = [p for p, k in majors if k == kind]
-        side_periods = [p for p, k, _ in entries if k == kind]
-
-        collapsed = collapse_minor_group(kind, minor_periods, major_periods, side_periods, periods)
-        if collapsed:
-            groups.append(collapsed)
-        else:
-            labels = [BIG_BANK_PERIOD_ALIAS.get(p, p)
-                      for p in sorted(set(minor_periods), key=periods.index)]
-            groups.append(join_period_labels(labels) + kind)
-
-    return '和'.join(groups)
+    return join_kind_groups(groups)
 
 
 def describe_big_bank_flows(detail, periods):
@@ -387,9 +398,8 @@ def describe_big_bank_flows(detail, periods):
             continue
 
         clauses.append(f"{direction}国债主要为{format_bond_picks(majors, periods)}")
-        minor_text = format_minor_picks(minors, majors, entries, periods)
-        if minor_text:
-            clauses.append(f"同时小幅{direction}{minor_text}")
+        if minors:
+            clauses.append(f"同时小幅{direction}{format_bond_picks(minors, periods)}")
 
     return clauses
 
@@ -411,9 +421,10 @@ def analyze_big_bank(file_path):
 
 # ==================== 交易盘/配置盘整体表述 ====================
 
-# "Result"sheet 中整体合计的取数位置（今日、昨日）
-TRADING_CELLS = ('R2', 'R3')
-ALLOCATION_CELLS = ('S2', 'S3')
+# "Result"sheet 中的取数位置
+REPORT_DATE_CELL = 'A2'                # 报告日期
+TRADING_CELLS = ('R2', 'R3')           # 交易盘今日、昨日
+ALLOCATION_CELLS = ('S2', 'S3')        # 配置盘今日、昨日
 
 # 交易盘讲"净买入/净卖出"，配置盘讲"增持/减持"
 TRADING_WORDS = {'buy': '净买入', 'sell': '净卖出', 'to_buy': '转为净买入', 'to_sell': '转为净卖出'}
@@ -437,20 +448,28 @@ def describe_overall_position(today, yesterday, words):
 
 def analyze_overall_positions(file_path):
     """
-    读取 Result sheet，返回 (交易盘表述, 配置盘表述)
+    读取 Result sheet，返回 (报告日期, 交易盘表述, 配置盘表述)
     """
     try:
         df = pd.read_excel(file_path, sheet_name='Result', header=None)
     except Exception as e:
         print(f"读取Result数据时出错: {e}")
-        return "", ""
+        return "", "", ""
+
+    try:
+        report_date = pd.to_datetime(cell_value(df, REPORT_DATE_CELL))
+        date_text = f"{report_date.month}月{report_date.day}日"
+    except Exception:
+        date_text = ""
 
     def describe(cells, words):
         today = safe_convert_to_float(cell_value(df, cells[0]))
         yesterday = safe_convert_to_float(cell_value(df, cells[1]))
         return describe_overall_position(today, yesterday, words)
 
-    return describe(TRADING_CELLS, TRADING_WORDS), describe(ALLOCATION_CELLS, ALLOCATION_WORDS)
+    return (date_text,
+            describe(TRADING_CELLS, TRADING_WORDS),
+            describe(ALLOCATION_CELLS, ALLOCATION_WORDS))
 
 
 def merge_similar_descriptions(desc_list):
@@ -542,21 +561,21 @@ def analyze_institution_behavior():
         # 大行国债买卖分析
         big_bank_analysis = analyze_big_bank(file_path)
 
-        # 交易盘、配置盘整体表述
-        trading_desc, allocation_desc = analyze_overall_positions(file_path)
+        # 报告日期、交易盘与配置盘整体表述
+        date_text, trading_desc, allocation_desc = analyze_overall_positions(file_path)
 
         # 输出分析结果
         print("\n债市情绪跟踪—07")
         print("")
         if big_bank_analysis:
-            print(f"7月日，{big_bank_analysis}。")
+            print(f"{date_text}，{big_bank_analysis}。")
         print("")
-        print(f"交易盘整体债券{trading_desc}，")
+        print(f"交易盘整体债券{trading_desc}。")
         print(fund_analysis + "。")
         print(other_products_analysis + "。")
         print(securities_analysis + "。")
         print("")
-        print(f"配置型机构整体债券{allocation_desc}，")
+        print(f"配置型机构整体债券{allocation_desc}。")
         print(rural_bank_analysis + "；")
         print(insurance_analysis + "；")
         print(wealth_management_analysis + "。")
