@@ -449,25 +449,25 @@ def describe_overall_position(today, yesterday, words):
 def analyze_overall_positions(file_path):
     """
     读取 Result sheet，返回 (报告日期, 交易盘表述, 配置盘表述)
+    报告日期取不到时返回 None
     """
     try:
         df = pd.read_excel(file_path, sheet_name='Result', header=None)
     except Exception as e:
         print(f"读取Result数据时出错: {e}")
-        return "", "", ""
+        return None, "", ""
 
     try:
         report_date = pd.to_datetime(cell_value(df, REPORT_DATE_CELL))
-        date_text = f"{report_date.month}月{report_date.day}日"
     except Exception:
-        date_text = ""
+        report_date = None
 
     def describe(cells, words):
         today = safe_convert_to_float(cell_value(df, cells[0]))
         yesterday = safe_convert_to_float(cell_value(df, cells[1]))
         return describe_overall_position(today, yesterday, words)
 
-    return (date_text,
+    return (report_date,
             describe(TRADING_CELLS, TRADING_WORDS),
             describe(ALLOCATION_CELLS, ALLOCATION_WORDS))
 
@@ -562,13 +562,17 @@ def analyze_institution_behavior():
         big_bank_analysis = analyze_big_bank(file_path)
 
         # 报告日期、交易盘与配置盘整体表述
-        date_text, trading_desc, allocation_desc = analyze_overall_positions(file_path)
+        report_date, trading_desc, allocation_desc = analyze_overall_positions(file_path)
+
+        # 标题用月日（如0723），正文用"7月23日"
+        title_date = report_date.strftime('%m%d') if report_date is not None else ""
+        date_prefix = f"{report_date.month}月{report_date.day}日，" if report_date is not None else ""
 
         # 输出分析结果
-        print("\n债市情绪跟踪—07")
+        print(f"\n债市情绪跟踪—{title_date}")
         print("")
         if big_bank_analysis:
-            print(f"{date_text}，{big_bank_analysis}。")
+            print(f"{date_prefix}{big_bank_analysis}。")
         print("")
         print(f"交易盘整体债券{trading_desc}。")
         print(fund_analysis + "。")
