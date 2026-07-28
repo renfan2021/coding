@@ -346,13 +346,9 @@ app.calculation = 'automatic'       # 恢复自动计算
 tdu = time.time() - t0
 print('%02d 正在重新计算公式并保存...' % tdu )
 
-# 如果文件名不含"完整版"，重新隐藏日度数据图片sheet
-if "完整版" not in file_name:
-    target_sheet = output_xl.sheets['2-日度数据图片 (改) ']
-    target_sheet.api.Visible = 0  # 0 表示 xlSheetHidden
-
 #output_file = '现券市场交易情况汇总跟踪--更新至{}.xlsx'.format(end_date)
 #output_xl.save(output_file)
+# 注意：此处日度数据图片sheet仍保持可见，桌面副本要的就是这一版；主文件随后隐藏该sheet再存一次
 output_xl.save()
 
 tdu = time.time() - t0
@@ -360,13 +356,22 @@ print('%02d 主文件保存完毕。' % tdu )
 
 ############################################
 # 附加任务：如果文件名不含"完整版"，则复制一份到桌面（固定文件名，重名直接替换）
+# 桌面副本保留可见的"2-日度数据图片 (改) "sheet，主文件仍按原样隐藏该sheet
 if "完整版" not in file_name:
     desktop_copy_path = r'D:\Desktop\现券市场交易情况汇总跟踪--更新至.xlsx'
     src_main_path = os.path.join(script_dir, file_name)
     shutil.copy2(src_main_path, desktop_copy_path)  # copy2会直接覆盖同名文件
 
     tdu = time.time() - t0
-    print('%02d 最终文件已复制到桌面：%s' % (tdu, desktop_copy_path))
+    print('%02d 最终文件已复制到桌面（日度数据图片sheet可见）：%s' % (tdu, desktop_copy_path))
+
+    # 主文件重新隐藏日度数据图片sheet后再保存一次
+    target_sheet = output_xl.sheets['2-日度数据图片 (改) ']
+    target_sheet.api.Visible = 0  # 0 表示 xlSheetHidden
+    output_xl.save()
+
+    tdu = time.time() - t0
+    print('%02d 主文件已隐藏日度数据图片sheet并重新保存。' % tdu )
 
 ############################################
 # 附加任务：如果文件名含"完整版"，则复制一份到邮箱附件文件夹
@@ -446,19 +451,34 @@ if "完整版" in file_name:
         except Exception:
             continue
 
-    review_xl = xw.Book(review_path)
-    review_sht = review_xl.sheets[review_sheet_name]
+    # 打开时自动更新外部链接并屏蔽弹窗，免去手动点"更新"
+    prev_alerts = app.api.DisplayAlerts
+    prev_ask_links = app.api.AskToUpdateLinks
+    app.api.DisplayAlerts = False       # 屏蔽"包含到不安全外部源的链接"等提示
+    app.api.AskToUpdateLinks = False    # 不询问，直接按下面的UpdateLinks参数处理
+    try:
+        if review_opened:
+            review_xl = xw.Book(review_path)
+        else:
+            # 位置参数：Filename, UpdateLinks(3 = xlUpdateLinksAlways，等同于手动点"更新"）
+            app.api.Workbooks.Open(review_path, 3)
+            review_xl = app.books[os.path.basename(review_path)]
 
-    # 第一步：原C14:D23 -> C2:D11
-    old_values = review_sht.range("C14:D23").value
-    review_sht.range("C2:D11").value = [[to_number(v) for v in row] for row in old_values]
+        review_sht = review_xl.sheets[review_sheet_name]
 
-    # 第二步：新增数据文件的C5:D14 -> C14:D23
-    review_sht.range("C14:D23").value = new_values
+        # 第一步：原C14:D23 -> C2:D11
+        old_values = review_sht.range("C14:D23").value
+        review_sht.range("C2:D11").value = [[to_number(v) for v in row] for row in old_values]
 
-    review_xl.save()
-    if not review_opened:
-        review_xl.close()
+        # 第二步：新增数据文件的C5:D14 -> C14:D23
+        review_sht.range("C14:D23").value = new_values
+
+        review_xl.save()
+        if not review_opened:
+            review_xl.close()
+    finally:
+        app.api.DisplayAlerts = prev_alerts
+        app.api.AskToUpdateLinks = prev_ask_links
 
     tdu = time.time() - t0
     print('%02d 《每日现券点评》「%s」sheet已更新' % (tdu, review_sheet_name))
