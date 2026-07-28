@@ -250,9 +250,9 @@ BIG_BANK_YESTERDAY_TOTAL_ROW = 11      # 昨日合计 E11
 BIG_BANK_TODAY_ROWS = (14, 22)         # 今日明细 B14:D22
 BIG_BANK_TODAY_TOTAL_ROW = 23          # 今日合计 E23
 
-# 期限档在行文中的习惯叫法：≦1Y 称"1Y"，1-3Y 保留区间，其余一律取区间右端
+# 期限档在行文中的习惯叫法：≦1Y 称"1Y及以内"，1-3Y 保留区间，其余一律取区间右端
 BIG_BANK_PERIOD_ALIAS = {
-    '≦1Y': '1Y', '<=1Y': '1Y', '≤1Y': '1Y',
+    '≦1Y': '1Y及以内', '<=1Y': '1Y及以内', '≤1Y': '1Y及以内',
     '1-3Y': '1-3Y',
     '3-5Y': '5Y', '5-7Y': '7Y', '7-10Y': '10Y',
     '10-15Y': '15Y', '15-20Y': '20Y', '20-30Y': '30Y',
@@ -389,7 +389,7 @@ def merge_big_bank_periods(selected, periods):
     把选中的期限档按连续性合并成区间
 
     单档直接用习惯叫法，连续多档按区间左右边界表述：
-        ≦1Y+1-3Y      -> 3Y以内
+        ≦1Y+1-3Y      -> 3Y及以内
         3-5Y+5-7Y     -> 3-7Y
         20-30Y+>30Y   -> 20Y以上
     """
@@ -419,7 +419,7 @@ def merge_big_bank_periods(selected, periods):
         elif lower == 0 and upper is None:
             labels.append('全期限')
         elif lower == 0:
-            labels.append(f'{upper}Y以内')
+            labels.append(f'{upper}Y及以内')
         elif upper is None:
             labels.append(f'{lower}Y以上')
         else:
