@@ -67,10 +67,55 @@ for i in range(len(dirs2)):
         month.append(int(dirs2[i][13:15]))
 dtpp = np.array(dtpp) #用于扔进numpy对应下标
 
+def is_book_open(app, path):
+    """判断某个文件是否已在该Excel实例中打开"""
+    path = os.path.normcase(os.path.abspath(path))
+    for bk in app.books:
+        try:
+            if os.path.normcase(bk.fullname) == path:
+                return True
+        except Exception:
+            continue
+    return False
+
+def open_book_no_prompt(app, path):
+    """打开工作簿并自动更新外部链接，屏蔽"更新链接/只读/修复"等对话框
+    这些对话框是模态的，一旦弹出会让COM调用无限期挂起（表现为程序卡住不动）
+    文件若已打开则直接接管，不重复打开"""
+    path = os.path.abspath(path)
+    for bk in app.books:
+        try:
+            if os.path.normcase(bk.fullname) == os.path.normcase(path):
+                return bk
+        except Exception:
+            continue
+    prev_alerts = app.api.DisplayAlerts
+    prev_ask_links = app.api.AskToUpdateLinks
+    app.api.DisplayAlerts = False       # 屏蔽弹窗，Excel按默认选项处理
+    app.api.AskToUpdateLinks = False    # 不询问是否更新链接
+    try:
+        # 位置参数：Filename, UpdateLinks(3 = xlUpdateLinksAlways，等同于手动点"更新")
+        wb = app.api.Workbooks.Open(path, 3)
+    finally:
+        app.api.DisplayAlerts = prev_alerts
+        app.api.AskToUpdateLinks = prev_ask_links
+    return app.books[wb.Name]
+
 tdu = time.time() - t0
 print('%02d 正在打开待更新《汇总跟踪》文件...' % tdu )
 
-output_xl=xw.Book(file_name)
+# 先取得（或启动）Excel实例，Excel保持可见，万一真弹框也能看见并手动处理
+if xw.apps.count == 0:
+    app = xw.App(visible=True, add_book=False)
+else:
+    app = xw.apps.active
+app.visible = True
+
+output_xl = open_book_no_prompt(app, os.path.join(script_dir, file_name))
+
+if output_xl.api.ReadOnly:
+    raise RuntimeError('《汇总跟踪》文件被以只读方式打开（可能被其他Excel进程占用），'
+                       '请关闭所有Excel进程并删除目录下的 ~$ 临时文件后重试')
 
 # 关闭Excel自动计算以提升性能
 app = output_xl.app
@@ -443,42 +488,22 @@ if "完整版" in file_name:
     new_values = [[to_number(v) for v in row] for row in wind_df.values.tolist()]
 
     # 判断《每日现券点评》是否本来就开着，只有本程序打开的才在处理完后关闭
-    review_opened = False
-    for bk in app.books:
-        try:
-            if os.path.normcase(bk.fullname) == os.path.normcase(review_path):
-                review_opened = True
-        except Exception:
-            continue
+    review_opened = is_book_open(app, review_path)
 
     # 打开时自动更新外部链接并屏蔽弹窗，免去手动点"更新"
-    prev_alerts = app.api.DisplayAlerts
-    prev_ask_links = app.api.AskToUpdateLinks
-    app.api.DisplayAlerts = False       # 屏蔽"包含到不安全外部源的链接"等提示
-    app.api.AskToUpdateLinks = False    # 不询问，直接按下面的UpdateLinks参数处理
-    try:
-        if review_opened:
-            review_xl = xw.Book(review_path)
-        else:
-            # 位置参数：Filename, UpdateLinks(3 = xlUpdateLinksAlways，等同于手动点"更新"）
-            app.api.Workbooks.Open(review_path, 3)
-            review_xl = app.books[os.path.basename(review_path)]
+    review_xl = open_book_no_prompt(app, review_path)
+    review_sht = review_xl.sheets[review_sheet_name]
 
-        review_sht = review_xl.sheets[review_sheet_name]
+    # 第一步：原C14:D23 -> C2:D11
+    old_values = review_sht.range("C14:D23").value
+    review_sht.range("C2:D11").value = [[to_number(v) for v in row] for row in old_values]
 
-        # 第一步：原C14:D23 -> C2:D11
-        old_values = review_sht.range("C14:D23").value
-        review_sht.range("C2:D11").value = [[to_number(v) for v in row] for row in old_values]
+    # 第二步：新增数据文件的C5:D14 -> C14:D23
+    review_sht.range("C14:D23").value = new_values
 
-        # 第二步：新增数据文件的C5:D14 -> C14:D23
-        review_sht.range("C14:D23").value = new_values
-
-        review_xl.save()
-        if not review_opened:
-            review_xl.close()
-    finally:
-        app.api.DisplayAlerts = prev_alerts
-        app.api.AskToUpdateLinks = prev_ask_links
+    review_xl.save()
+    if not review_opened:
+        review_xl.close()
 
     tdu = time.time() - t0
     print('%02d 《每日现券点评》「%s」sheet已更新' % (tdu, review_sheet_name))
@@ -540,7 +565,7 @@ if "完整版" not in file_name:
     template_yjj_dir = r'D:\Desktop\邮箱附件\晏建军'
     template_output_path = os.path.join(template_yjj_dir, template_output_name)
     
-    template_xl = xw.Book(template_path)
+    template_xl = open_book_no_prompt(app, template_path)
     
     sheets_to_keep = ['国债', '政金债', '地方政府债', '中票', '短融超短融', '企业债', '同业存单', '其他', 'ABS']
     
