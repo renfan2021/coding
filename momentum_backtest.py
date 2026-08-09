@@ -14,6 +14,9 @@ class MomentumBacktest:
     交易口径：每 rebalance_period 个交易日在【收盘】按策略条件筛选产生信号，
     但当日不交易，于【次日开盘】换仓（卖出旧组合 + 等权买入新组合），
     以模拟理想状态下的真实执行，避免用当日收盘价选券又赚当日收益的前视偏差。
+    信号日之间的间隔严格为 rebalance_period 个交易日；若当日筛不出组合，
+    则次日继续尝试，不消耗调仓周期。执行日剔除买不到的券（停牌/无开盘价/
+    零成交），在可买券中重新等权；若全部买不到则顺延一日、旧组合继续持有。
     """
 
     def __init__(self, data_path, start_date='2018-01-01', end_date=None,
@@ -123,6 +126,24 @@ class MomentumBacktest:
             return c / pc - 1
         return 0.0
 
+    def _is_tradable(self, df_date, code):
+        """执行日能否按开盘价买入：需有当日行情、有效开盘价、当日有成交。
+
+        用于换仓时剔除停牌/无行情的入选券，避免把资金分配给一只买不到的
+        标的（其收益会被记为 0，等价于隐性持有现金）。
+        """
+        if df_date is None or code not in df_date.index:
+            return False
+        o = self._val(df_date, code, 'open')
+        if not pd.notna(o) or o <= 0:
+            return False
+        # vol 缺失时不作判断，避免误杀；仅在明确为 0 时判定不可交易
+        if 'vol' in df_date.columns:
+            v = df_date.at[code, 'vol']
+            if pd.notna(v) and v <= 0:
+                return False
+        return True
+
     # ------------------------------------------------------------------ #
     #  回测主循环                                                         #
     # ------------------------------------------------------------------ #
@@ -135,7 +156,8 @@ class MomentumBacktest:
 
         positions = {}                # {code: market_value}，以NAV为单位，估值于上一收盘
         pending_codes = None          # 信号日产生、待次日开盘执行的目标持仓
-        rebalance_counter = 0
+        pending_record = None         # 与 pending_codes 对应的调仓记录，执行时回填
+        last_signal_idx = None        # 上一次成功产生信号的交易日序号（调仓时钟锚点）
         period_id = 0                 # 持仓周期编号（每次开盘换仓 +1）
         nav = 1.0
 
@@ -147,7 +169,15 @@ class MomentumBacktest:
             executed_today = False
 
             # ---- (1) 若昨日有信号，今日开盘执行换仓 ----
+            # 剔除执行日买不到的券（停牌/无开盘价/零成交），在可买券中重新等权，
+            # 否则这部分资金收益记 0，相当于回测里凭空持有了现金
+            tradable, skipped = [], set()
             if pending_codes is not None:
+                tradable = [c for c in pending_codes
+                            if self._is_tradable(df_date, c)]
+                skipped = set(pending_codes) - set(tradable)
+
+            if tradable:
                 executed_today = True
 
                 # (a) 旧组合隔夜收益后于开盘卖出
@@ -165,10 +195,9 @@ class MomentumBacktest:
 
                 # (b) 开盘等权买入新组合，吃日内收益至收盘
                 period_id += 1
-                n = len(pending_codes)
-                per_w = nav_open / n
+                per_w = nav_open / len(tradable)
                 new_positions = {}
-                for code in pending_codes:
+                for code in tradable:
                     intr = self._intraday(df_date, code)
                     contrib_records.append({
                         'date': date, 'code': code, 'period_id': period_id,
@@ -178,9 +207,17 @@ class MomentumBacktest:
 
                 positions = new_positions
                 nav = sum(positions.values())
+
+                if pending_record is not None:
+                    pending_record['exec_date'] = date      # 回填实际执行日
+                    pending_record['n_executed'] = len(tradable)
+                    pending_record['codes_skipped'] = skipped
                 pending_codes = None
+                pending_record = None
 
             # ---- (2) 普通持有日：收盘到收盘，权重自然漂移 ----
+            # 入选券全部不可交易时（极端情况）不换仓，旧组合照常持有，
+            # pending_codes 保留至下一交易日重试
             elif positions:
                 total_mv = sum(positions.values())
                 new_positions = {}
@@ -196,7 +233,10 @@ class MomentumBacktest:
             # else: 空仓（如首日），nav 不变
 
             # ---- (3) 信号日收盘筛选，标记次日开盘执行 ----
-            need_signal = (i == 0) or (rebalance_counter >= self.rebalance_period)
+            # 调仓时钟以「上一次成功产生信号的交易日」为锚，信号间隔严格等于
+            # rebalance_period 个交易日（旧的计数器写法会多出 1 天）
+            need_signal = (last_signal_idx is None) or \
+                          (i - last_signal_idx >= self.rebalance_period)
             if need_signal and (i + 1 < n_days):
                 filtered = self._filter_universe(df_date)
                 selected = self._select_portfolio(filtered)
@@ -204,21 +244,24 @@ class MomentumBacktest:
                     old_codes = set(positions.keys())
                     new_codes = list(selected.index)
                     pending_codes = new_codes
-                    rebalance_records.append({
+                    pending_record = {
                         'signal_date': date,
                         'exec_date': self.trade_dates[i + 1],
                         'n_universe': len(df_date),
                         'n_filtered': len(filtered),
                         'n_selected': len(selected),
+                        'n_executed': 0,
                         'codes_in': set(new_codes) - old_codes,
                         'codes_out': old_codes - set(new_codes),
+                        'codes_skipped': set(),
                         'turnover': len(
                             (set(new_codes) - old_codes) | (old_codes - set(new_codes))
                         ) / max(len(set(new_codes) | old_codes), 1)
-                    })
-                rebalance_counter = 0
-            else:
-                rebalance_counter += 1
+                    }
+                    rebalance_records.append(pending_record)
+                    # 仅在成功选出组合时推进调仓时钟；选券为空则次日继续尝试，
+                    # 不再白白消耗一整个调仓周期
+                    last_signal_idx = i
 
             nav_records.append({
                 'date': date,
@@ -370,8 +413,11 @@ class MomentumBacktest:
             print(f"\n信号日: {rec['signal_date'].strftime('%Y-%m-%d')} → "
                   f"执行日: {rec['exec_date'].strftime('%Y-%m-%d')}")
             print(f"  全市场: {rec['n_universe']}只 → 筛选后: {rec['n_filtered']}只 → "
-                  f"入选: {rec['n_selected']}只")
+                  f"入选: {rec['n_selected']}只 → 实际买入: {rec['n_executed']}只")
             print(f"  换手率: {rec['turnover']:.2%}")
+            if rec['codes_skipped']:
+                print(f"  执行日不可交易被剔除: {len(rec['codes_skipped'])}只 "
+                      f"({';'.join(str(c) for c in rec['codes_skipped'])})")
             if rec['codes_in']:
                 print(f"  新增: {len(rec['codes_in'])}只")
             if rec['codes_out']:
@@ -463,11 +509,14 @@ class MomentumBacktest:
                 'n_universe': rec['n_universe'],
                 'n_filtered': rec['n_filtered'],
                 'n_selected': rec['n_selected'],
+                'n_executed': rec['n_executed'],
                 'turnover': rec['turnover'],
                 'n_codes_in': len(rec['codes_in']),
                 'n_codes_out': len(rec['codes_out']),
+                'n_codes_skipped': len(rec['codes_skipped']),
                 'codes_in': ';'.join(str(c) for c in rec['codes_in']),
-                'codes_out': ';'.join(str(c) for c in rec['codes_out'])
+                'codes_out': ';'.join(str(c) for c in rec['codes_out']),
+                'codes_skipped': ';'.join(str(c) for c in rec['codes_skipped'])
             })
         rebalance_df = pd.DataFrame(rebalance_rows)
 
