@@ -135,7 +135,7 @@ class MomentumBacktest:
 
         positions = {}                # {code: market_value}，以NAV为单位，估值于上一收盘
         pending_codes = None          # 信号日产生、待次日开盘执行的目标持仓
-        rebalance_counter = 0
+        last_signal_i = None          # 上一次产生信号的交易日序号
         period_id = 0                 # 持仓周期编号（每次开盘换仓 +1）
         nav = 1.0
 
@@ -196,7 +196,8 @@ class MomentumBacktest:
             # else: 空仓（如首日），nav 不变
 
             # ---- (3) 信号日收盘筛选，标记次日开盘执行 ----
-            need_signal = (i == 0) or (rebalance_counter >= self.rebalance_period)
+            need_signal = (last_signal_i is None) or \
+                (i - last_signal_i >= self.rebalance_period)
             if need_signal and (i + 1 < n_days):
                 filtered = self._filter_universe(df_date)
                 selected = self._select_portfolio(filtered)
@@ -216,9 +217,7 @@ class MomentumBacktest:
                             (set(new_codes) - old_codes) | (old_codes - set(new_codes))
                         ) / max(len(set(new_codes) | old_codes), 1)
                     })
-                rebalance_counter = 0
-            else:
-                rebalance_counter += 1
+                last_signal_i = i
 
             nav_records.append({
                 'date': date,
