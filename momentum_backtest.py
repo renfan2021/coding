@@ -278,16 +278,25 @@ class MomentumBacktest:
         return metrics
 
     def calc_yearly_metrics(self):
+        """计算每年的绩效指标。
+
+        当年收益率与回撤均以【上一年末净值】为基期：year_data['nav'].iloc[0]
+        是当年首个交易日【收盘后】的净值，已含当天涨跌，用它作分母会把每年
+        第一天的收益漏掉（而该收益又计入了当年的波动率/夏普/胜率），并导致
+        各年收益率连乘对不上总收益率。
+        """
         df = self.nav_df.copy()
         df['year'] = df.index.year
         years = sorted(df['year'].unique())
 
         yearly_results = []
+        prev_year_end_nav = 1.0
         for year in years:
             year_data = df[df['year'] == year]
             returns = year_data['daily_return']
 
-            year_return = year_data['nav'].iloc[-1] / year_data['nav'].iloc[0] - 1
+            year_end_nav = year_data['nav'].iloc[-1]
+            year_return = year_end_nav / prev_year_end_nav - 1
             volatility = returns.std() * np.sqrt(252)
             rf_daily = 0.03 / 252
             sharpe = (returns.mean() - rf_daily) / returns.std() * np.sqrt(252) \
@@ -295,7 +304,8 @@ class MomentumBacktest:
             win_rate = (returns > 0).sum() / (returns != 0).sum() \
                 if (returns != 0).sum() > 0 else 0
 
-            cummax = year_data['nav'].cummax()
+            # 回撤的峰值同样从上一年末净值起算，年初即回落的情形不会被漏记
+            cummax = year_data['nav'].cummax().clip(lower=prev_year_end_nav)
             drawdown = (year_data['nav'] - cummax) / cummax
             max_dd = drawdown.min()
 
@@ -310,6 +320,8 @@ class MomentumBacktest:
                 '平均持仓数': year_data['n_holdings'].mean(),
                 '交易天数': len(year_data)
             })
+
+            prev_year_end_nav = year_end_nav
 
         self.yearly_df = pd.DataFrame(yearly_results)
         return self.yearly_df
