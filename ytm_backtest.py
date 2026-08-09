@@ -1,3 +1,5 @@
+import os
+import time
 import pandas as pd
 import numpy as np
 import warnings
@@ -416,18 +418,50 @@ class LudeBacktest:
             print(f"个券贡献明细已导出: {output_path}")
         return result_df
 
-    def save_results(self, output_dir=None):
-        """将所有指标和结果保存到指定目录"""
-        import os
+    def _write_with_fallback(self, path, write_fn, label):
+        """写出单个结果文件，失败不中断其余导出。
+
+        目标文件正被 Excel/WPS 打开时，Windows 会独占锁定它，to_csv/to_excel
+        直接抛 PermissionError。回测本身可能已经跑了几分钟，不该因为一个文件
+        写不进去就把整轮结果全丢掉，因此这里退回到带时间戳的备用文件名；
+        备用名仍失败（如整个目录不可写）则跳过并继续写下一个。
+        """
+        try:
+            write_fn(path)
+            print(f"{label}已保存: {path}")
+            return path
+        except PermissionError:
+            base, ext = os.path.splitext(path)
+            alt = f"{base}_{time.strftime('%Y%m%d_%H%M%S')}{ext}"
+            try:
+                write_fn(alt)
+                print(f"[警告] {path} 被占用（通常是已在 Excel/WPS 中打开），"
+                      f"{label}改存为: {alt}")
+                return alt
+            except OSError as e:
+                print(f"[错误] {label}写入失败，已跳过: {e}")
+                return None
+        except OSError as e:
+            print(f"[错误] {label}写入失败，已跳过: {e}")
+            return None
+
+    def save_results(self, output_dir=None, prefix='ytm'):
+        """将所有指标和结果保存到指定目录。
+
+        output_dir 默认取数据文件所在目录；prefix 决定输出文件名前缀，
+        不同策略跑进同一目录时不会互相覆盖。
+        """
         if output_dir is None:
-            output_dir = os.path.dirname(self.data_path)
+            output_dir = os.path.dirname(os.path.abspath(self.data_path))
 
         os.makedirs(output_dir, exist_ok=True)
+        written = []
 
         # 1. 保存每日净值
-        nav_path = os.path.join(output_dir, 'lude_nav.csv')
-        self.nav_df.to_csv(nav_path, encoding='utf-8-sig')
-        print(f"每日净值已保存: {nav_path}")
+        written.append(self._write_with_fallback(
+            os.path.join(output_dir, f'{prefix}_nav.csv'),
+            lambda p: self.nav_df.to_csv(p, encoding='utf-8-sig'),
+            '每日净值'))
 
         # 2. 绩效指标（整体+分年度）合并为一个Excel
         metrics = self.calc_metrics()
@@ -455,24 +489,36 @@ class LudeBacktest:
         rebalance_df = pd.DataFrame(rebalance_rows)
 
         # 整体指标+分年度指标+调仓记录 合并写入一个Excel
-        metrics_path = os.path.join(output_dir, 'lude_metrics.xlsx')
-        with pd.ExcelWriter(metrics_path, engine='openpyxl') as writer:
-            metrics_df.to_excel(writer, sheet_name='整体指标', index=False)
-            yearly.to_excel(writer, sheet_name='分年度指标', index=False)
-            rebalance_df.to_excel(writer, sheet_name='调仓记录', index=False)
-        print(f"绩效指标及调仓记录已保存: {metrics_path}")
+        def _write_metrics(p):
+            with pd.ExcelWriter(p, engine='openpyxl') as writer:
+                metrics_df.to_excel(writer, sheet_name='整体指标', index=False)
+                yearly.to_excel(writer, sheet_name='分年度指标', index=False)
+                rebalance_df.to_excel(writer, sheet_name='调仓记录', index=False)
+
+        written.append(self._write_with_fallback(
+            os.path.join(output_dir, f'{prefix}_metrics.xlsx'),
+            _write_metrics, '绩效指标及调仓记录'))
 
         # 4. 每日持仓数据量大，直接保存为csv
         holdings_df = self.export_daily_holdings()
-        holdings_path = os.path.join(output_dir, 'lude_daily_holdings.csv')
-        holdings_df.to_csv(holdings_path, index=False, encoding='utf-8-sig')
-        print(f"每日持仓已保存: {holdings_path}")
+        written.append(self._write_with_fallback(
+            os.path.join(output_dir, f'{prefix}_daily_holdings.csv'),
+            lambda p: holdings_df.to_csv(p, index=False, encoding='utf-8-sig'),
+            '每日持仓'))
 
         # 5. 个券持仓贡献明细
-        contrib_path = os.path.join(output_dir, 'lude_bond_contribution.csv')
-        self.export_bond_contribution(contrib_path)
+        contrib_df = self.export_bond_contribution()
+        written.append(self._write_with_fallback(
+            os.path.join(output_dir, f'{prefix}_bond_contribution.csv'),
+            lambda p: contrib_df.to_csv(p, index=False, encoding='utf-8-sig'),
+            '个券贡献明细'))
 
-        print(f"\n所有结果已保存至目录: {output_dir}")
+        n_ok = sum(1 for p in written if p)
+        print(f"\n{n_ok}/{len(written)} 个结果文件已保存至目录: {output_dir}")
+        if n_ok < len(written):
+            print("提示: 失败的文件请关闭占用它的程序（Excel/WPS）后重新执行 "
+                  "bt.save_results()，无需重跑回测")
+        return written
 
 
 if __name__ == '__main__':
