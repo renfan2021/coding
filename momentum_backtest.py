@@ -6,10 +6,18 @@ warnings.filterwarnings('ignore')
 
 
 class MomentumBacktest:
-    """正股反转转债策略回测。
+    """转债动量/反转策略回测。
 
-    策略信号：基础筛选后，按正股近 momentum_window 日涨跌幅排序，
-    取动量最低的后 top_pct 比例（至少 1 只）等权持有（反转策略）。
+    策略信号：基础筛选后，按近 momentum_window 日涨跌幅排序，取 top_pct 比例
+    （至少 1 只）等权持有。信号由两个参数决定：
+
+      signal_source='bond'   用转债自身收盘价 close 算动量（转债价格动量）
+      signal_source='stock'  用正股收盘价 close_stk 算动量（正股动量）
+      direction='momentum'   取动量最高的一档（追涨）
+      direction='reversal'   取动量最低的一档（抄底）
+
+    两者组合出四种策略。转债自身价格不除权，因此 'bond' 不受正股送转/除息
+    造成的假跌影响；'stock' 则要求 close_stk 为复权价，否则除权日会产生伪信号。
 
     交易口径：每 rebalance_period 个交易日在【收盘】按策略条件筛选产生信号，
     但当日不交易，于【次日开盘】换仓（卖出旧组合 + 等权买入新组合），
@@ -19,14 +27,34 @@ class MomentumBacktest:
     零成交），在可买券中重新等权；若全部买不到则顺延一日、旧组合继续持有。
     """
 
+    # 信号源 -> 计算动量所用的价格列
+    SIGNAL_COLS = {'bond': 'close', 'stock': 'close_stk'}
+    SIGNAL_DESC = {'bond': '转债价格', 'stock': '正股'}
+    DIRECTION_DESC = {'momentum': '动量', 'reversal': '反转'}
+
     def __init__(self, data_path, start_date='2018-01-01', end_date=None,
-                 rebalance_period=20, momentum_window=20, top_pct=0.1):
+                 rebalance_period=20, momentum_window=20, top_pct=0.1,
+                 signal_source='bond', direction='momentum'):
+        if signal_source not in self.SIGNAL_COLS:
+            raise ValueError(
+                f"signal_source 须为 {sorted(self.SIGNAL_COLS)} 之一，"
+                f"收到 {signal_source!r}")
+        if direction not in self.DIRECTION_DESC:
+            raise ValueError(
+                f"direction 须为 {sorted(self.DIRECTION_DESC)} 之一，"
+                f"收到 {direction!r}")
+
         self.data_path = data_path
         self.start_date = pd.to_datetime(start_date)
         self.end_date = pd.to_datetime(end_date) if end_date else None
         self.rebalance_period = rebalance_period
         self.momentum_window = momentum_window
         self.top_pct = top_pct
+        self.signal_source = signal_source
+        self.direction = direction
+        self.signal_col = self.SIGNAL_COLS[signal_source]
+        # 结果文件前缀，避免不同信号组合互相覆盖
+        self.tag = f"{signal_source}_{direction}"
         self.data = self._load_data(data_path)
 
         self.trade_dates = sorted(self.data['trade_date'].unique())
@@ -46,9 +74,17 @@ class MomentumBacktest:
             self.data.drop_duplicates('code').set_index('code')['name'].to_dict()
         )
 
+        print(f"策略: {self.strategy_name()}")
         print(f"回测区间: {self.trade_dates[0].strftime('%Y-%m-%d')} 至 "
               f"{self.trade_dates[-1].strftime('%Y-%m-%d')}")
         print(f"交易日数量: {len(self.trade_dates)}")
+
+    def strategy_name(self):
+        return (f"{self.SIGNAL_DESC[self.signal_source]}"
+                f"{self.DIRECTION_DESC[self.direction]}策略 "
+                f"(近{self.momentum_window}日涨跌幅 "
+                f"{'Top' if self.direction == 'momentum' else 'Bottom'} "
+                f"{self.top_pct:.0%}, 等权)")
 
     def _load_data(self, data_path):
         print("加载数据...")
@@ -61,14 +97,19 @@ class MomentumBacktest:
             if col in df.columns:
                 df[col] = pd.to_numeric(df[col], errors='coerce')
 
-        # 反转信号：正股近 momentum_window 日涨跌幅（信号日收盘可得，无前视）
+        # 动量信号：signal_col 近 momentum_window 日涨跌幅（信号日收盘可得，无前视）
+        if self.signal_col not in df.columns:
+            raise KeyError(
+                f"signal_source='{self.signal_source}' 需要数据列 "
+                f"'{self.signal_col}'，但 {data_path} 中不存在")
         df = df.sort_values(['code', 'trade_date'])
-        df['close_stk'] = pd.to_numeric(df['close_stk'], errors='coerce')
-        df['momentum'] = df.groupby('code')['close_stk'].transform(
+        df[self.signal_col] = pd.to_numeric(df[self.signal_col], errors='coerce')
+        df['momentum'] = df.groupby('code')[self.signal_col].transform(
             lambda x: x / x.shift(self.momentum_window) - 1
         )
         print(f"数据加载完成，共{df['code'].nunique()}只转债，"
-              f"{df['trade_date'].nunique()}个交易日")
+              f"{df['trade_date'].nunique()}个交易日"
+              f"（动量取自 {self.signal_col}）")
         return df
 
     # ------------------------------------------------------------------ #
@@ -86,11 +127,17 @@ class MomentumBacktest:
         return df_date[mask]
 
     def _select_portfolio(self, df_filtered):
-        """筛选后取动量最低的后 top_pct 作为组合成分（反转策略）"""
+        """筛选后按 direction 取动量最高/最低的 top_pct 作为组合成分。
+
+        dropna 保证入选券的 momentum_window 窗口数据完整，因此上市天数不足的
+        次新券即使通过了 list_days 筛选也不会入选。
+        """
         df_valid = df_filtered.dropna(subset=['momentum'])
         if len(df_valid) == 0:
             return df_valid
         n_select = max(1, int(np.ceil(len(df_valid) * self.top_pct)))
+        if self.direction == 'momentum':
+            return df_valid.nlargest(n_select, 'momentum')
         return df_valid.nsmallest(n_select, 'momentum')
 
     # ------------------------------------------------------------------ #
@@ -367,8 +414,8 @@ class MomentumBacktest:
         print("\n" + "=" * 60)
         print("               策略回测报告")
         print("=" * 60)
-        print(f"\n策略: 正股反转策略 (近{self.momentum_window}日涨跌幅 "
-              f"后{self.top_pct:.0%}, 等权)")
+        print(f"\n策略: {self.strategy_name()}")
+        print(f"信号: {self.signal_col}  ({self.signal_source}/{self.direction})")
         print(f"执行: 信号日收盘筛选，次日开盘换仓")
         print(f"回测区间: {self.nav_df.index[0].strftime('%Y-%m-%d')} 至 "
               f"{self.nav_df.index[-1].strftime('%Y-%m-%d')}")
@@ -488,7 +535,7 @@ class MomentumBacktest:
         os.makedirs(output_dir, exist_ok=True)
 
         # 1. 每日净值
-        nav_path = os.path.join(output_dir, 'momentum_nav.csv')
+        nav_path = os.path.join(output_dir, f'{self.tag}_nav.csv')
         self.nav_df.to_csv(nav_path, encoding='utf-8-sig')
         print(f"每日净值已保存: {nav_path}")
 
@@ -520,7 +567,7 @@ class MomentumBacktest:
             })
         rebalance_df = pd.DataFrame(rebalance_rows)
 
-        metrics_path = os.path.join(output_dir, 'momentum_metrics.xlsx')
+        metrics_path = os.path.join(output_dir, f'{self.tag}_metrics.xlsx')
         with pd.ExcelWriter(metrics_path, engine='openpyxl') as writer:
             metrics_df.to_excel(writer, sheet_name='整体指标', index=False)
             yearly.to_excel(writer, sheet_name='分年度指标', index=False)
@@ -529,28 +576,80 @@ class MomentumBacktest:
 
         # 3. 每日持仓
         holdings_df = self.export_daily_holdings()
-        holdings_path = os.path.join(output_dir, 'momentum_daily_holdings.csv')
+        holdings_path = os.path.join(output_dir, f'{self.tag}_daily_holdings.csv')
         holdings_df.to_csv(holdings_path, index=False, encoding='utf-8-sig')
         print(f"每日持仓已保存: {holdings_path}")
 
         # 4. 个券持仓贡献明细
-        contrib_path = os.path.join(output_dir, 'momentum_bond_contribution.csv')
+        contrib_path = os.path.join(output_dir, f'{self.tag}_contribution.csv')
         self.export_bond_contribution(contrib_path)
 
         print(f"\n所有结果已保存至目录: {output_dir}")
 
 
+def compare_signals(data_path, sources=('bond', 'stock'),
+                    directions=('momentum', 'reversal'), **kwargs):
+    """在同一引擎、同一交易口径下横向对比多种信号组合。
+
+    数据缺少某信号所需列时（例如没有 close_stk）跳过该组合而非报错。
+    """
+    rows = []
+    for src in sources:
+        for direc in directions:
+            try:
+                bt = MomentumBacktest(data_path, signal_source=src,
+                                      direction=direc, **kwargs)
+            except KeyError as e:
+                print(f"跳过 {src}/{direc}: {e}")
+                continue
+            bt.run()
+            m = bt.calc_metrics()
+            rows.append({
+                '信号': f"{src}/{direc}",
+                '总收益率': m['总收益率'],
+                '年化收益率': m['年化收益率'],
+                '年化波动率': m['年化波动率'],
+                '夏普比率': m['夏普比率'],
+                '最大回撤': m['最大回撤'],
+                '收益回撤比': m['收益回撤比'],
+                '胜率': m['胜率'],
+                '平均持仓数': m['平均持仓数'],
+            })
+
+    result = pd.DataFrame(rows)
+    print("\n" + "=" * 78)
+    print("               信号组合横向对比（同一引擎，次日开盘换仓）")
+    print("=" * 78)
+    print(f"{'信号':<18}{'总收益':>10}{'年化':>9}{'波动':>9}{'夏普':>7}"
+          f"{'最大回撤':>10}{'收益回撤比':>9}{'胜率':>8}")
+    print("-" * 78)
+    for _, r in result.iterrows():
+        print(f"{r['信号']:<18}{r['总收益率']:>10.2%}{r['年化收益率']:>9.2%}"
+              f"{r['年化波动率']:>9.2%}{r['夏普比率']:>7.2f}"
+              f"{r['最大回撤']:>10.2%}{r['收益回撤比']:>9.2f}{r['胜率']:>8.2%}")
+    print("=" * 78)
+    return result
+
+
 if __name__ == '__main__':
+    DATA = r"D:\Desktop\转债PPT\cb_data.csv"
+
     bt = MomentumBacktest(
-        data_path=r"D:\Desktop\转债PPT\cb_data.csv",
+        data_path=DATA,
         start_date='2018-01-01',
         end_date=None,
         rebalance_period=20,
         momentum_window=20,
-        top_pct=0.1
+        top_pct=0.1,
+        signal_source='bond',       # 'bond' 转债自身价格 / 'stock' 正股价格
+        direction='momentum'        # 'momentum' 追涨 / 'reversal' 抄底
     )
 
     bt.run()
     bt.print_report()
     bt.print_rebalance_log(last_n=5)
     bt.save_results()
+
+    # 四种信号组合的横向对比（同一引擎、同一口径）
+    # compare_signals(DATA, start_date='2018-01-01', rebalance_period=20,
+    #                 momentum_window=20, top_pct=0.1)
